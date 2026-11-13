@@ -10,7 +10,7 @@ whenever the loader asks for the root, and on demand after an install.
 
 Both writers share the folder on a host that runs native Desktop too, so this keeps Electron's
 on-disk contract exactly: the marker's fields, the order (a copy follows its package, else first home wins), adoption of a byte-equal
-marker-less copy, a byte compare for linked dev checkouts, staged publication, and a prune that
+marker-less copy, a byte compare of the entry point, staged publication, and a prune that
 only fires when the source is really gone.
 """
 
@@ -267,17 +267,27 @@ def materialize_desktop_half(package_dir: Path, app_root: Path, name: str) -> Pa
             and not target_is_link
             and existing["source"] == str(source_dir)
             and bool(existing.get("linked")) == linked
-            and (
-                _same_file(target / "plugin.js", entry)
-                if linked
-                else existing.get("sourceMtimeMs", 0) >= marker["sourceMtimeMs"]
-            )
+            and _same_file(target / "plugin.js", entry)
         ):
-            # A copy made before markers named the version learns it in place.
-            if existing.get("version") == marker.get("version"):
-                return None
-            _write_marker(target, {**existing, "version": marker.get("version")})
-            return target
+            # The copy already holds this source's bytes: current, whatever the clock says. A
+            # timestamp alone misses a ``cp -p``, an archive extracted with its own mtimes, a restore
+            # or a same-tick rewrite that lands an equal or older mtime on changed bytes (the copy
+            # would keep the old JS while its marker named the new version), and re-copies a touch.
+            # ``sourceMtimeMs`` stays in the marker for older writers.
+            if existing.get("version") != marker.get("version"):
+                # A copy made before markers named the version, or one whose ``plugin.js`` the update
+                # left as it was, learns the version in place.
+                _write_marker(target, {**existing, "version": marker.get("version"),
+                                       "sourceMtimeMs": marker["sourceMtimeMs"]})
+                return target
+            if existing["sourceMtimeMs"] == -1:
+                # A corrupt stamp is repaired best-effort, so the next pass retries it instead of
+                # failing a healthy half.
+                try:
+                    _write_marker(target, marker)
+                except OSError as exc:
+                    logger.warning("desktop-plugins: cannot repair marker of %s: %s", name, exc)
+            return None
 
     ignore = root_layout_ignore(source_dir, package_dir)
     if ignore is not None or not linked:
